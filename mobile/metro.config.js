@@ -1,7 +1,5 @@
-const { getDefaultConfig } = require('expo/metro-config');
-
+const path = require("node:path");
+const { getDefaultConfig } = require("expo/metro-config");
 const config = getDefaultConfig(__dirname);
-
-config.resolver.unstable_enablePackageExports = false;
-
+config.watchFolders.push(path.resolve(__dirname, "../shared"));
 module.exports = config;

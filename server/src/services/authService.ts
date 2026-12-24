@@ -1,195 +1,89 @@
+import type { Session } from "../../../shared/contracts.js";
 import bcrypt from "bcrypt";
-import User from "../models/User.js";
+import { randomBytes, createHash } from "node:crypto";
+import jwt, { type SignOptions } from "jsonwebtoken";
+import User, { type IUser } from "../models/User.js";
 import RefreshToken from "../models/RefreshToken.js";
-import {
-  generateAccessToken,
-} from "../utils/token.js";
-import { DuplicateUserError, InvalidCredentialsError, UnauthorizedError, UnprocessableEntityError } from "../utils/errors.js";
-import crypto from "crypto";
 import { env } from "../config/env.js";
+import { InvalidCredentialsError, UnauthorizedError } from "../utils/errors.js";
 import { withTransaction } from "../utils/transaction.js";
-import { logger } from "../utils/logger.js";
+import type { ClientSession } from "mongoose";
 
-export const signupService = async (name: string, email: string, mobileNumber: string, password: string) => {
-  // Check if user already exists
-  const existingUser = await User.findOne({
-    $or: [{ email }, { mobileNumber }]
+export const lifetime = parseInt(env.JWT_REFRESH_EXPIRES_IN, 10) * 86400000;
+const digest = (value: string) => createHash("sha256").update(value).digest("hex");
+function credentials() {
+  const refreshToken = randomBytes(48).toString("hex");
+  return {
+    refreshToken,
+    record: { token: digest(refreshToken), expiresAt: new Date(Date.now() + lifetime) },
+  };
+}
+function issue(user: IUser, sid: string, refreshToken: string): Session {
+  const userId = String(user._id);
+  const accessToken = jwt.sign({ userId, sid }, env.JWT_SECRET, {
+    expiresIn: env.JWT_EXPIRES_IN,
+  } as SignOptions);
+  return {
+    accessToken,
+    refreshToken,
+    user: { id: userId, name: user.name, email: user.email, bio: user.bio ?? "" },
+  };
+}
+async function start(user: IUser, session: ClientSession | null = null) {
+  const { record, refreshToken } = credentials();
+  const entry = await new RefreshToken({ ...record, userId: user._id }).save({ session });
+  return issue(user, String(entry._id), refreshToken);
+}
+export async function signupService(
+  name: string,
+  email: string,
+  mobileNumber: string,
+  password: string,
+) {
+  const hash = await bcrypt.hash(password, 12);
+  return withTransaction(async (session) => {
+    const user = await new User({ name, email, mobileNumber, password: hash }).save({ session });
+    return start(user, session);
   });
-  
-  if (existingUser) {
-    const duplicateField = existingUser.email === email ? 'email address' : 'mobile number';
-    throw new DuplicateUserError(
-      `A user with this ${duplicateField} already exists. Please use a different ${duplicateField} or try logging in.`,
-      duplicateField === 'email address' ? 'email' : 'mobileNumber'
-    );
+}
+export async function loginService(emailOrPhone: string, password: string) {
+  const user = await User.findOne(
+    emailOrPhone.includes("@") ? { email: emailOrPhone } : { mobileNumber: emailOrPhone },
+  ).select("+password");
+  if (!user || !(await bcrypt.compare(password, user.password)))
+    throw new InvalidCredentialsError("Incorrect email, phone number or password.");
+  return start(user);
+}
+export async function refreshTokenService(value: string) {
+  const { record, refreshToken } = credentials();
+  const entry = await RefreshToken.findOneAndUpdate(
+    { token: digest(value), expiresAt: { $gt: new Date() } },
+    { $set: record },
+  );
+  const user = entry && (await User.findById(entry.userId));
+  if (!entry || !user) throw new UnauthorizedError("Sign in again.");
+  return issue(user, String(entry._id), refreshToken);
+}
+export const logoutService = (value: string) =>
+  RefreshToken.findOneAndDelete({ token: digest(value) });
+export async function verifyToken(value: string) {
+  let payload: string | jwt.JwtPayload;
+  try {
+    payload = jwt.verify(value, env.JWT_SECRET, { algorithms: ["HS256"] });
+  } catch {
+    throw new UnauthorizedError("Sign in again.");
   }
-
-  // Hash password
-  const hashedPassword = await bcrypt.hash(password, 10);
-
-  // Use transaction to ensure user and refresh token creation are atomic
-  const result = await withTransaction(async (session) => {
-    // Create user (session is optional - will be null if transactions not supported)
-    const createOptions = session ? { session } : {};
-    const users = await User.create([{
-      name,
-      email,
-      mobileNumber,
-      password: hashedPassword,
-    }], createOptions);
-
-    const createdUser = users[0];
-    if (!createdUser) {
-      throw new UnprocessableEntityError('Failed to create user account. Please try again or contact support if the problem persists.');
-    }
-
-    logger.info('New user created in database', {
-      userId: createdUser._id,
-      name: createdUser.name,
-      email: createdUser.email,
-      mobileNumber: createdUser.mobileNumber,
-    });
-
-    const accessToken = generateAccessToken(createdUser._id.toString());
-    
-    // Generate cryptographically secure refresh token
-    const refreshTokenValue = crypto.randomBytes(64).toString('hex');
-    
-    // Calculate expiration date from environment variable (default: 7 days)
-    const expiresInDays = parseInt(env.JWT_REFRESH_EXPIRES_IN.replace('d', '')) || 7;
-    const expiresAt = new Date();
-    expiresAt.setDate(expiresAt.getDate() + expiresInDays);
-    
-    // Invalidate any existing refresh tokens for this user
-    const deleteOptions = session ? { session } : {};
-    await RefreshToken.deleteMany({ userId: createdUser._id }, deleteOptions);
-    
-    // Create new refresh token
-    await RefreshToken.create([{
-      userId: createdUser._id,
-      token: refreshTokenValue,
-      expiresAt,
-    }], createOptions);
-
-    logger.info('Tokens generated for user', {
-      userId: createdUser._id,
-    });
-
-    return { user: createdUser, accessToken, refreshToken: refreshTokenValue };
-  });
-
-  return result;
-};
-
-export const loginService = async (emailOrPhone: string, password: string) => {
-  // Check if it's email or phone
-  const isEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailOrPhone);
-  const query = isEmail 
-    ? { email: emailOrPhone }
-    : { mobileNumber: emailOrPhone };
-  
-  const user = await User.findOne(query).select("+password");
-  if (!user) {
-    throw new InvalidCredentialsError("Invalid email/phone number or password. Please check your credentials and try again.");
-  }
-
-  const isMatch = await bcrypt.compare(password, user.password);
-  if (!isMatch) {
-    throw new InvalidCredentialsError("Invalid email/phone number or password. Please check your credentials and try again.");
-  }
-
-  const accessToken = generateAccessToken(user._id.toString());
-  
-  // Use transaction to ensure refresh token operations are atomic
-  const refreshTokenResult = await withTransaction(async (session) => {
-    // Generate cryptographically secure refresh token
-    const refreshTokenValue = crypto.randomBytes(64).toString('hex');
-    
-    // Calculate expiration date from environment variable (default: 7 days)
-    const expiresInDays = parseInt(env.JWT_REFRESH_EXPIRES_IN.replace('d', '')) || 7;
-    const expiresAt = new Date();
-    expiresAt.setDate(expiresAt.getDate() + expiresInDays);
-    
-    // Invalidate any existing refresh tokens for this user (session is optional)
-    const deleteOptions = session ? { session } : {};
-    await RefreshToken.deleteMany({ userId: user._id }, deleteOptions);
-    
-    // Create new refresh token (session is optional)
-    const createOptions = session ? { session } : {};
-    await RefreshToken.create([{
-      userId: user._id,
-      token: refreshTokenValue,
-      expiresAt,
-    }], createOptions);
-
-    return refreshTokenValue;
-  });
-
-  return { user, accessToken, refreshToken: refreshTokenResult };
-};
-
-/**
- * Refresh token service with token rotation
- * When a refresh token is used, it's invalidated and a new one is issued
- */
-export const refreshTokenService = async (token: string) => {
-  // Find the refresh token
-  const refreshTokenDoc = await RefreshToken.findOne({ token });
-  
-  if (!refreshTokenDoc) {
-    throw new UnauthorizedError("Invalid refresh token. Please log in again to get a new token.");
-  }
-  
-  // Check if token is expired
-  if (refreshTokenDoc.expiresAt < new Date()) {
-    // Delete expired token
-    await RefreshToken.deleteOne({ _id: refreshTokenDoc._id });
-    throw new UnauthorizedError("Your refresh token has expired. Please log in again to continue.");
-  }
-  
-  const userId = refreshTokenDoc.userId.toString();
-  
-  // Verify user still exists
-  const user = await User.findById(userId);
-  if (!user) {
-    // Clean up orphaned token
-    await RefreshToken.deleteOne({ _id: refreshTokenDoc._id });
-    throw new UnauthorizedError("The user associated with this token no longer exists. Please contact support.");
-  }
-  
-  // Generate new access token
-  const accessToken = generateAccessToken(userId);
-  
-  // Use transaction to ensure token rotation is atomic
-  const newRefreshToken = await withTransaction(async (session) => {
-    // Token rotation: Invalidate old token and create new one
-    const newRefreshTokenValue = crypto.randomBytes(64).toString('hex');
-    const expiresInDays = parseInt(env.JWT_REFRESH_EXPIRES_IN.replace('d', '')) || 7;
-    const expiresAt = new Date();
-    expiresAt.setDate(expiresAt.getDate() + expiresInDays);
-    
-    // Delete old token (session is optional)
-    const deleteOptions = session ? { session } : {};
-    await RefreshToken.deleteOne({ _id: refreshTokenDoc._id }, deleteOptions);
-    
-    // Create new refresh token (session is optional)
-    const createOptions = session ? { session } : {};
-    await RefreshToken.create([{
-      userId: user._id,
-      token: newRefreshTokenValue,
-      expiresAt,
-    }], createOptions);
-    
-    return newRefreshTokenValue;
-  });
-  
-  return { accessToken, refreshToken: newRefreshToken };
-};
-
-/**
- * Logout service - invalidates all refresh tokens for the user
- */
-export const logoutService = async (userId: string) => {
-  // Delete all refresh tokens for this user
-  await RefreshToken.deleteMany({ userId });
-};
+  if (
+    typeof payload === "string" ||
+    !payload.exp ||
+    !payload.sid ||
+    !payload.userId ||
+    !(await RefreshToken.exists({
+      _id: payload.sid,
+      userId: payload.userId,
+      expiresAt: { $gt: new Date() },
+    }))
+  )
+    throw new UnauthorizedError("Sign in again.");
+  return { userId: String(payload.userId), sid: String(payload.sid), expires: payload.exp * 1000 };
+}

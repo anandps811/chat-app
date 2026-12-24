@@ -1,4 +1,4 @@
-import mongoose, { Schema, Document } from 'mongoose';
+import mongoose, { Schema, type Document } from "mongoose";
 
 export interface IRefreshToken extends Document {
   userId: mongoose.Types.ObjectId;
@@ -11,7 +11,7 @@ const refreshTokenSchema = new Schema<IRefreshToken>(
   {
     userId: {
       type: Schema.Types.ObjectId,
-      ref: 'User',
+      ref: "User",
       required: true,
       index: true,
     },
@@ -29,13 +29,12 @@ const refreshTokenSchema = new Schema<IRefreshToken>(
   },
   {
     timestamps: true,
-  }
+  },
 );
 
 // Index for faster lookups
 refreshTokenSchema.index({ userId: 1, token: 1 });
 
-const RefreshToken = mongoose.model<IRefreshToken>('RefreshToken', refreshTokenSchema);
+const RefreshToken = mongoose.model<IRefreshToken>("RefreshToken", refreshTokenSchema);
 
 export default RefreshToken;
-

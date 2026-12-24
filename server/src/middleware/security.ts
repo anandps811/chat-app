@@ -1,5 +1,5 @@
-import helmet from 'helmet';
-import { env } from '../config/env.js';
+import helmet from "helmet";
+import { env } from "../config/env.js";
 
 /**
  * Security headers middleware using Helmet
@@ -12,8 +12,14 @@ export const securityHeaders = helmet({
       defaultSrc: ["'self'"],
       styleSrc: ["'self'", "'unsafe-inline'"],
       scriptSrc: ["'self'"],
-      imgSrc: ["'self'", 'data:', 'https:', 'http:'], // Allow images from any source
-      connectSrc: ["'self'", 'http://localhost:*', 'http://10.0.2.2:*', 'http://192.168.*:*', 'https:'], // Allow API connections from various origins
+      imgSrc: ["'self'", "data:", "https:", "http:"], // Allow images from any source
+      connectSrc: [
+        "'self'",
+        "http://localhost:*",
+        "http://10.0.2.2:*",
+        "http://192.168.*:*",
+        "https:",
+      ], // Allow API connections from various origins
       fontSrc: ["'self'"],
       objectSrc: ["'none'"],
       mediaSrc: ["'self'"],
@@ -23,21 +29,24 @@ export const securityHeaders = helmet({
   // Cross-Origin Embedder Policy
   crossOriginEmbedderPolicy: false, // Set to true if you need COEP
   // Cross-Origin Opener Policy
-  crossOriginOpenerPolicy: { policy: 'same-origin-allow-popups' },
+  crossOriginOpenerPolicy: { policy: "same-origin-allow-popups" },
   // Cross-Origin Resource Policy
-  crossOriginResourcePolicy: { policy: 'cross-origin' }, // Allow cross-origin resources (for API access)
+  crossOriginResourcePolicy: { policy: "cross-origin" }, // Allow cross-origin resources (for API access)
   // DNS Prefetch Control
   dnsPrefetchControl: true,
   // Frameguard - prevents clickjacking
-  frameguard: { action: 'deny' },
+  frameguard: { action: "deny" },
   // Hide Powered-By header
   hidePoweredBy: true,
   // HSTS (HTTP Strict Transport Security) - only in production
-  hsts: env.NODE_ENV === 'production' ? {
-    maxAge: 31536000, // 1 year
-    includeSubDomains: true,
-    preload: true,
-  } : false,
+  hsts:
+    env.NODE_ENV === "production"
+      ? {
+          maxAge: 31536000, // 1 year
+          includeSubDomains: true,
+          preload: true,
+        }
+      : false,
   // IE No Open
   ieNoOpen: true,
   // No Sniff - prevents MIME type sniffing
@@ -46,8 +55,7 @@ export const securityHeaders = helmet({
   originAgentCluster: true,
 
   // Referrer Policy
-  referrerPolicy: { policy: 'no-referrer' },
+  referrerPolicy: { policy: "no-referrer" },
   // XSS Protection (legacy, but still useful)
   xssFilter: true,
 });
-

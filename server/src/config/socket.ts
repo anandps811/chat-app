@@ -1,325 +1,102 @@
-import { Server as HTTPServer } from 'http';
-import { Server as SocketIOServer, Socket } from 'socket.io';
-import { verifyToken } from '../services/jwtService.js';
+import type { Server as HTTPServer } from "node:http";
+import { Server } from "socket.io";
+import { z } from "zod";
+import { origins } from "./env.js";
+import { verifyToken } from "../services/authService.js";
+import { send, access, like, read } from "../services/chatService.js";
 import {
-  findOrCreateChat,
-  verifyChatAccess,
-  createMessage,
-  formatMessagePayload,
-  markChatMessagesAsRead,
-  toggleMessageLike,
-} from '../services/chatService.js';
-import User from '../models/User.js';
-import { logger } from '../utils/logger.js';
-import { env } from './env.js';
+  chatIdParamSchema,
+  chatMessageIdParamsSchema,
+  sendMessageSchema,
+} from "../validations/chatValidation.js";
 
-interface AuthenticatedSocket extends Socket {
-  userId?: string;
+let io: Server;
+export const disconnectSession = (id: string) => io.in(`session:${id}`).disconnectSockets();
+export const isUserOnline = (id: string) => io.sockets.adapter.rooms.has(`user:${id}`);
+export function publish({ participants, message }: Awaited<ReturnType<typeof send>>) {
+  const target = io.to(participants.map((id) => `user:${id}`));
+  target.emit("new-message", { message });
+  target.emit("chat-updated", {
+    chatId: message.chatId,
+    lastMessage: message.content,
+    timestamp: message.timestamp,
+  });
 }
-
-// Store active users (userId -> socketId[])
-const activeUsers = new Map<string, Set<string>>();
-
-/**
- * Get CORS origin configuration for Socket.IO
- * Matches the Express CORS configuration
- */
-const getSocketCorsOrigin = (): string | string[] | boolean => {
-  // In development, allow all origins for easier local development
-  if (env.NODE_ENV === 'development') {
-    return true;
-  }
-
-  // In production, use whitelist from environment variable
-  if (env.ALLOWED_ORIGINS) {
-    const origins = env.ALLOWED_ORIGINS.split(',').map(origin => origin.trim()).filter(Boolean);
-    if (origins.length > 0) {
-      return origins;
-    }
-  }
-
-  // Fallback: in production without ALLOWED_ORIGINS, allow all (not recommended)
-  if (env.NODE_ENV === 'production') {
-    logger.warn('Socket.IO CORS: ALLOWED_ORIGINS not set in production. Allowing all origins (not recommended for security).');
-  }
-  
-  return true;
-};
-
-export const initializeSocket = (httpServer: HTTPServer): SocketIOServer => {
-  const io = new SocketIOServer(httpServer, {
-    cors: {
-      origin: getSocketCorsOrigin(),
-      credentials: true,
-      methods: ['GET', 'POST'],
-    },
-    transports: ['websocket', 'polling'],
+export function publishLike({ participants, ...result }: Awaited<ReturnType<typeof like>>) {
+  io.to(participants.map((id) => `user:${id}`)).emit("message-like-toggled", result);
+}
+export function initializeSocket(server: HTTPServer) {
+  io = new Server(server, {
+    cors: { origin: origins, credentials: true },
+    maxHttpBufferSize: 32768,
+    allowRequest: (req, cb) =>
+      cb(
+        null,
+        !req.headers.origin ||
+          origins.includes(req.headers.origin) ||
+          req.headers.origin === `https://${req.headers.host}` ||
+          req.headers.origin === `http://${req.headers.host}`,
+      ),
   });
-
-  // Authentication middleware for socket connections
-  io.use(async (socket: AuthenticatedSocket, next) => {
+  io.use(async (socket, next) => {
     try {
-      const token = socket.handshake.auth.token || socket.handshake.headers.authorization?.replace('Bearer ', '');
-
-      if (!token) {
-        return next(new Error('Authentication error: No token provided'));
-      }
-
-      const decoded = verifyToken(token);
-      socket.userId = decoded.userId;
+      socket.data.session = await verifyToken(socket.handshake.auth.token);
       next();
-    } catch (error: any) {
-      next(new Error(`Authentication error: ${error.message}`));
+    } catch {
+      next(new Error("Sign in again."));
     }
   });
-
-  io.on('connection', (socket: AuthenticatedSocket) => {
-    const userId = socket.userId;
-
-    if (!userId) {
-      socket.disconnect();
-      return;
-    }
-
-    logger.info(`User connected`, { userId, socketId: socket.id });
-
-    // Track active user
-    if (!activeUsers.has(userId)) {
-      activeUsers.set(userId, new Set());
-    }
-    activeUsers.get(userId)!.add(socket.id);
-
-    // Notify others that this user is online
-    socket.broadcast.emit('user-online', { userId });
-
-    // Join user's personal room for direct notifications
-    socket.join(`user:${userId}`);
-
-    // Handle joining a chat room
-    socket.on('join-chat', async (chatId: string) => {
-      try {
-        // Check if already in the room to prevent duplicate joins
-        const rooms = Array.from(socket.rooms);
-        if (rooms.includes(`chat:${chatId}`)) {
-          return; // Already in the room, skip
+  io.on("connection", (socket) => {
+    const { userId, sid, expires } = socket.data.session as Awaited<ReturnType<typeof verifyToken>>;
+    socket.join([`session:${sid}`, `user:${userId}`]);
+    const timer = setTimeout(() => socket.disconnect(true), Math.max(0, expires - Date.now()));
+    socket.on("disconnect", () => clearTimeout(timer));
+    let windowStart = Date.now(),
+      count = 0;
+    const on = (name: string, action: (data: unknown) => Promise<void>) =>
+      socket.on(name, async (data) => {
+        if (Date.now() - windowStart >= 60000) {
+          windowStart = Date.now();
+          count = 0;
         }
-
-        const { error } = await verifyChatAccess(chatId, userId);
-        if (error) {
-          socket.emit('error', { message: error.message });
+        if (++count > 180 || Date.now() >= expires) {
+          socket.disconnect(true);
           return;
         }
-        socket.join(`chat:${chatId}`);
-        logger.debug(`User joined chat`, { userId, chatId });
-      } catch (error) {
-        logger.error('Error joining chat', { error, userId, chatId });
-        socket.emit('error', { message: 'Failed to join chat' });
-      }
-    });
-
-    // Handle leaving a chat room
-    socket.on('leave-chat', (chatId: string) => {
-      // Check if actually in the room before leaving
-      const rooms = Array.from(socket.rooms);
-      if (!rooms.includes(`chat:${chatId}`)) {
-        return; // Not in the room, skip
-      }
-      
-      socket.leave(`chat:${chatId}`);
-      logger.debug(`User left chat`, { userId, chatId });
-    });
-
-    // Handle sending a message
-    socket.on('send-message', async (data: {
-      chatId: string;
-      content: string;
-    }) => {
-      try {
-        const { chatId, content } = data;
-
-        if (!content || content.trim().length === 0) {
-          socket.emit('error', { message: 'Message content is required' });
-          return;
+        try {
+          await action(data);
+        } catch {
+          socket.emit("error", { message: "Could not complete this action." });
         }
-
-        // Verify chat exists and user is a participant, or create it
-        let chat;
-        let actualChatId = chatId;
-        
-        // First, try to verify if chatId is an existing chat
-        const { chat: existingChat, error: accessError } = await verifyChatAccess(chatId, userId);
-        
-        if (accessError) {
-          // Chat doesn't exist, try to create it (chatId might be a userId)
-          const { chat: newChat, error: createError } = await findOrCreateChat(userId, chatId);
-          
-          if (createError) {
-            socket.emit('error', { message: createError.message });
-            return;
-          }
-          
-          chat = newChat;
-          actualChatId = chat._id.toString();
-          
-          // Join the correct chat room
-          if (actualChatId !== chatId) {
-            socket.join(`chat:${actualChatId}`);
-          }
-          
-          // Emit chat-created event to notify clients
-          const otherParticipantId = chat.participants.find((p: any) => p.toString() !== userId)?.toString();
-          if (otherParticipantId) {
-            io.to(`user:${otherParticipantId}`).emit('chat-created', {
-              chatId: actualChatId,
-              participants: chat.participants.map((p: any) => p.toString()),
-            });
-          }
-          io.to(`user:${userId}`).emit('chat-created', {
-            chatId: actualChatId,
-            participants: chat.participants.map((p: any) => p.toString()),
-          });
-        } else {
-          chat = existingChat;
-        }
-
-        // Create and save message
-        const savedMessage = await createMessage(chat, {
-          senderId: userId,
-          content,
-        });
-
-        if (!savedMessage || !savedMessage._id) {
-          socket.emit('error', { message: 'Failed to retrieve saved message' });
-          return;
-        }
-
-        // Format and emit message
-        const messagePayload = formatMessagePayload(savedMessage, actualChatId);
-        
-        // Emit to all users in the chat room
-        io.to(`chat:${actualChatId}`).emit('new-message', { message: messagePayload });
-        
-        // For one-on-one chats, get the other participant
-        const otherParticipantId = chat.participants.find((p: any) => p.toString() !== userId)?.toString();
-        
-        // Emit to sender's personal room
-        io.to(`user:${userId}`).emit('new-message', { message: messagePayload });
-        
-        if (otherParticipantId) {
-          io.to(`user:${otherParticipantId}`).emit('new-message', { message: messagePayload });
-        }
-
-        // Emit chat update to both participants
-        const chatUpdate = {
-          chatId: actualChatId,
-          lastMessage: savedMessage.content || '',
-          timestamp: messagePayload.timestamp,
-        };
-        
-        if (otherParticipantId) {
-          io.to(`user:${otherParticipantId}`).emit('chat-updated', chatUpdate);
-        }
-        io.to(`user:${userId}`).emit('chat-updated', chatUpdate);
-
-        // Confirm message sent with actual chatId (in case chat was just created)
-        socket.emit('message-sent', { 
-          messageId: savedMessage._id.toString(),
-          chatId: actualChatId,
-          wasNewChat: actualChatId !== chatId, // Indicates if chat was just created
-        });
-      } catch (error: any) {
-        logger.error('Error sending message', { error, userId, chatId: data.chatId });
-        socket.emit('error', { message: 'Failed to send message' });
-      }
-    });
-
-    // Handle typing indicator
-    socket.on('typing', (data: { chatId: string; isTyping: boolean }) => {
-      socket.to(`chat:${data.chatId}`).emit('user-typing', {
-        userId,
-        chatId: data.chatId,
-        isTyping: data.isTyping,
       });
+    on("join-chat", async (data) => {
+      const { chatId } = chatIdParamSchema.parse({ chatId: data });
+      await access(chatId, userId);
+      await socket.join(`chat:${chatId}`);
     });
-
-    // Handle marking messages as read
-    socket.on('mark-read', async (data: { chatId: string }) => {
-      try {
-        const { chatId } = data;
-
-        const { chat, error } = await verifyChatAccess(chatId, userId);
-        if (error) {
-          return;
-        }
-
-        await markChatMessagesAsRead(chat, userId);
-
-        // Notify other participants
-        socket.to(`chat:${chatId}`).emit('messages-read', {
-          userId,
-          chatId,
-        });
-      } catch (error) {
-        logger.error('Error marking messages as read', { error, userId, chatId: data.chatId });
-      }
+    on("leave-chat", async (data) => {
+      await socket.leave(`chat:${chatIdParamSchema.parse({ chatId: data }).chatId}`);
     });
-
-    // Handle toggling message like
-    socket.on('toggle-message-like', async (data: { chatId: string; messageId: string }) => {
-      try {
-        const { chatId, messageId } = data;
-
-        const { chat, error } = await verifyChatAccess(chatId, userId);
-        if (error) {
-          return;
-        }
-
-        const result = await toggleMessageLike(chat, messageId, userId);
-        if (result.error) {
-          return;
-        }
-
-        // Notify all participants in the chat
-        io.to(`chat:${chatId}`).emit('message-like-toggled', {
-          chatId,
-          messageId,
-          userId,
-          isLiked: result.isLiked,
-          likesCount: result.likesCount,
-        });
-      } catch (error) {
-        logger.error('Error toggling message like', { error, userId, chatId: data.chatId, messageId: data.messageId });
-      }
+    on("typing", async (data) => {
+      const { chatId, isTyping } = chatIdParamSchema.extend({ isTyping: z.boolean() }).parse(data);
+      if (socket.rooms.has(`chat:${chatId}`))
+        socket.to(`chat:${chatId}`).emit("user-typing", { chatId, isTyping, userId });
     });
-
-    // Handle disconnection
-    socket.on('disconnect', async () => {
-      logger.info(`User disconnected`, { userId, socketId: socket.id });
-
-      // Remove socket from active users
-      const userSockets = activeUsers.get(userId);
-      if (userSockets) {
-        userSockets.delete(socket.id);
-        if (userSockets.size === 0) {
-          activeUsers.delete(userId);
-          
-          // Notify others that this user is offline
-          socket.broadcast.emit('user-offline', { userId });
-        }
-      }
+    on("mark-read", async (data) => {
+      const { chatId } = chatIdParamSchema.parse(data);
+      await read(chatId, userId);
+      socket.to(`chat:${chatId}`).emit("messages-read", { chatId, userId });
+    });
+    on("send-message", async (data) => {
+      const { chatId } = chatIdParamSchema.parse(data);
+      const result = await send(chatId, userId, sendMessageSchema.parse(data));
+      publish(result);
+      socket.emit("message-sent", { messageId: result.message.id, chatId });
+    });
+    on("toggle-message-like", async (data) => {
+      const { chatId, messageId } = chatMessageIdParamsSchema.parse(data);
+      publishLike(await like(chatId, messageId, userId));
     });
   });
-
   return io;
-};
-
-// Helper function to check if a user is online
-export const isUserOnline = (userId: string): boolean => {
-  return activeUsers.has(userId) && activeUsers.get(userId)!.size > 0;
-};
-
-// Helper function to get online users
-export const getOnlineUsers = (): string[] => {
-  return Array.from(activeUsers.keys());
-};
-
+}

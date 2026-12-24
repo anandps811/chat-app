@@ -1,0 +1,14 @@
+{
+  "name": "chatly-repo",
+  "private": true,
+  "scripts": {
+    "format": "biome format --write .",
+    "lint": "biome lint . && biome format .",
+    "check": "npm run lint && npm --prefix server test && npm --prefix client run build && npm --prefix mobile run typecheck",
+    "test:web": "npm --prefix server run build && node server/test/browser.js"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.12",
+    "playwright": "^1.66.1"
+  }
+}

@@ -1,11 +1,5 @@
 import { Router } from "express";
-import {
-  signup,
-  login,
-  refreshToken,
-  logout,
-} from "../controllers/auth.controller.js";
-import { protect } from "../middleware/authMiddleware.js";
+import { signup, login, refreshToken, logout } from "../controllers/auth.controller.js";
 import { authLimiter, refreshLimiter } from "../middleware/rateLimiter.js";
 
 const router = Router();
@@ -14,6 +8,7 @@ const router = Router();
 router.post("/signup", authLimiter, signup);
 router.post("/login", authLimiter, login);
 router.post("/refresh", refreshLimiter, refreshToken);
-router.post("/logout", protect, logout);
+router.post("/restore", refreshLimiter, refreshToken);
+router.post("/logout", logout);
 
 export default router;
